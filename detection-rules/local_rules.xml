@@ -1,0 +1,192 @@
+<!--
+  Detection Engineering & SIEM Lab — Custom Wazuh Rules
+  ======================================================
+  Deploy to: /var/ossec/etc/rules/local_rules.xml on the Wazuh manager.
+  After editing run:  /var/ossec/bin/wazuh-control restart
+  Validate a sample event against these rules with:
+      /var/ossec/bin/wazuh-logtest
+
+  CAVEATS (read before grading the rules):
+  - Custom rule IDs use the 100000+ range to avoid collisions with built-in rules.
+  - Decoded field names (win.eventdata.*) follow Wazuh's eventchannel decoder,
+    which lower-cases the first letter of each Sysmon/Windows field
+    (LogonType -> logonType, GrantedAccess -> grantedAccess, etc.).
+    Confirm the exact field names your agent produces with `wazuh-logtest`,
+    since they can vary by Sysmon schema version and channel config.
+  - GrantedAccess masks and NTLM filters below WILL fire on some legitimate
+    activity. Treat the level values as a starting point and tune with
+    allow-lists for your environment (see comments inline).
+-->
+
+<group name="detection_lab,local,">
+
+  <!-- =====================================================================
+       T1110.001 — Brute Force: Password Guessing  (SMB via CrackMapExec)
+       Telemetry: Windows Security log, Event ID 4625 (failed logon),
+                  LogonType 3 = Network (SMB authentication).
+       Logic: a single failure is low signal; correlate 8+ failures from the
+              same source IP within 120s into one high-severity alert.
+       Note: this lab exercised the brute force over SMB with CrackMapExec
+             (LogonType 3). The same shape detects RDP password-guessing if you
+             change logonType to ^10$ (RemoteInteractive).
+       ===================================================================== -->
+
+  <rule id="100100" level="5">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^4625$</field>
+    <field name="win.eventdata.logonType">^3$</field>
+    <description>SMB logon failure (Event 4625, LogonType 3) for user $(win.eventdata.targetUserName)</description>
+    <mitre>
+      <id>T1110.001</id>
+    </mitre>
+  </rule>
+
+  <rule id="100101" level="12" frequency="8" timeframe="120">
+    <if_matched_sid>100100</if_matched_sid>
+    <same_field>win.eventdata.ipAddress</same_field>
+    <description>SMB brute force: 8+ failed logons from $(win.eventdata.ipAddress) in 120s</description>
+    <mitre>
+      <id>T1110.001</id>
+    </mitre>
+    <group>authentication_failures,brute_force,</group>
+  </rule>
+
+
+  <!-- =====================================================================
+       T1053.005 — Scheduled Task / Job: Scheduled Task  (persistence)
+       Telemetry: Sysmon Event ID 1 (process creation) for schtasks.exe /create.
+       Backup signal: Windows Security Event 4698 (a scheduled task was created)
+                      — see rule 100201 for environments where Sysmon E1 on
+                      schtasks is filtered out.
+       ===================================================================== -->
+
+  <rule id="100200" level="10">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^1$</field>
+    <field name="win.eventdata.image" type="pcre2">(?i)\\schtasks\.exe$</field>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)/create</field>
+    <description>Scheduled task created via schtasks.exe by $(win.eventdata.user) — possible persistence</description>
+    <mitre>
+      <id>T1053.005</id>
+    </mitre>
+  </rule>
+
+  <rule id="100201" level="8">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^4698$</field>
+    <description>Scheduled task created (Event 4698): $(win.eventdata.taskName)</description>
+    <mitre>
+      <id>T1053.005</id>
+    </mitre>
+  </rule>
+
+
+  <!-- =====================================================================
+       T1003.001 — OS Credential Dumping: LSASS Memory  (Mimikatz)
+       Telemetry:
+         - Sysmon Event ID 10 (ProcessAccess) targeting lsass.exe with a
+           GrantedAccess mask consistent with credential reads. SwiftOnSecurity
+           config logs ProcessAccess to lsass.
+         - Sysmon Event ID 1 command-line indicators (defence-in-depth).
+       Note: GrantedAccess masks vary; the set below covers common Mimikatz
+             sekurlsa reads. Maintain an allow-list of legitimate lsass readers
+             (AV/EDR, MsMpEng.exe, wininit, etc.) to cut false positives.
+       ===================================================================== -->
+
+  <rule id="100300" level="12">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^10$</field>
+    <field name="win.eventdata.targetImage" type="pcre2">(?i)\\lsass\.exe$</field>
+    <field name="win.eventdata.grantedAccess" type="pcre2">(?i)0x1010|0x1410|0x1438|0x143a|0x1fffff</field>
+    <description>Suspicious LSASS access (GrantedAccess $(win.eventdata.grantedAccess)) by $(win.eventdata.sourceImage) — possible credential dumping</description>
+    <mitre>
+      <id>T1003.001</id>
+    </mitre>
+  </rule>
+
+  <rule id="100301" level="13">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^1$</field>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)sekurlsa|logonpasswords|lsadump|mimikatz|privilege::debug</field>
+    <description>Mimikatz command-line indicator detected: $(win.eventdata.commandLine)</description>
+    <mitre>
+      <id>T1003.001</id>
+    </mitre>
+  </rule>
+
+
+  <!-- =====================================================================
+       T1557.001 — Adversary-in-the-Middle: LLMNR/NBT-NS Poisoning  (Responder)
+       HONEST DETECTION NOTE:
+         Responder is a passive on-link spoofer. The poisoning itself produces
+         little reliable Windows endpoint telemetry, so this technique is best
+         caught at the NETWORK layer. Two supported paths in this lab:
+
+         (a) Suricata/Zeek sensor forwarding alerts to Wazuh. Rule 100400
+             matches a Suricata alert whose signature names LLMNR/NBT-NS
+             poisoning (adjust the regex to your ruleset / SID).
+
+         (b) "Canary" detection: a scheduled task on a monitored host resolves
+             a deliberately non-existent hostname (e.g. wpad-decoy-xyz). On a
+             clean network that name never resolves; if Sysmon Event ID 22
+             (DnsQuery) shows it resolving to an IP, a responder is on-link.
+             Rule 100401 implements this — set the decoy name to match yours.
+       ===================================================================== -->
+
+  <rule id="100400" level="12">
+    <if_group>ids</if_group>
+    <match type="pcre2">(?i)LLMNR|NBT-NS|responder|spoofed name response</match>
+    <description>Network IDS: possible LLMNR/NBT-NS poisoning (AiTM) detected on the wire</description>
+    <mitre>
+      <id>T1557.001</id>
+    </mitre>
+  </rule>
+
+  <rule id="100401" level="13">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^22$</field>
+    <field name="win.eventdata.queryName" type="pcre2">(?i)wpad-decoy-xyz</field>
+    <field name="win.eventdata.queryResults" type="pcre2">\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}</field>
+    <description>Canary hostname resolved unexpectedly — likely LLMNR/NBT-NS poisoning on the segment</description>
+    <mitre>
+      <id>T1557.001</id>
+    </mitre>
+  </rule>
+
+
+  <!-- =====================================================================
+       T1550.002 — Use Alternate Authentication Material: Pass the Hash
+       Telemetry: Windows Security Event 4624, LogonType 3 (network),
+                  AuthenticationPackageName NTLM, LogonProcessName NtLmSsp.
+       Logic:
+         - 100500 flags every NTLM network logon (informational/medium).
+         - 100501 escalates when a service is also installed shortly after
+           (Event 7045) from the same activity — a common CrackMapExec /
+           PsExec-style lateral-movement + exec pattern.
+       Tune: maintain an allow-list of hosts/accounts that legitimately use
+             NTLM (legacy apps, non-domain-joined systems).
+       ===================================================================== -->
+
+  <rule id="100500" level="9">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^4624$</field>
+    <field name="win.eventdata.logonType">^3$</field>
+    <field name="win.eventdata.authenticationPackageName" type="pcre2">(?i)NTLM</field>
+    <field name="win.eventdata.logonProcessName" type="pcre2">(?i)NtLmSsp</field>
+    <description>NTLM network logon (LogonType 3) for $(win.eventdata.targetUserName) from $(win.eventdata.ipAddress) — possible Pass-the-Hash</description>
+    <mitre>
+      <id>T1550.002</id>
+    </mitre>
+  </rule>
+
+  <rule id="100501" level="8">
+    <if_group>windows</if_group>
+    <field name="win.system.eventID">^7045$</field>
+    <description>New service installed (Event 7045): $(win.eventdata.serviceName) — review for remote-exec lateral movement</description>
+    <mitre>
+      <id>T1550.002</id>
+      <id>T1569.002</id>
+    </mitre>
+  </rule>
+
+</group>

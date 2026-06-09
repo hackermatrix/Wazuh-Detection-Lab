@@ -1,0 +1,19 @@
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Lab artifacts that should never be committed
+*.pcap
+*.cap
+captured-hashes*.txt
+secretsdump*.txt
+*.ntds
+*.dit
+wordlists/
+loot/
+
+# Wazuh local backups
+*.bak
